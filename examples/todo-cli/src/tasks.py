@@ -11,15 +11,17 @@ from __future__ import annotations
 from typing import List, Dict, Tuple
 
 
+# Global counter for the next task ID. Starts at 1.
+_next_id = 1
+
+
 def get_next_id(tasks: List[Dict]) -> int:
     """Return the next integer ID for a new task.
 
     IDs are sequential, starting at 1, and are never reused after deletion.
+    The counter is incremented each time a task is added.
     """
-    if not tasks:
-        return 1
-    max_id = max(task["id"] for task in tasks)
-    return max_id + 1
+    return _next_id
 
 
 def add_task(tasks: List[Dict], description: str) -> Dict:
@@ -33,6 +35,9 @@ def add_task(tasks: List[Dict], description: str) -> Dict:
     task_id = get_next_id(tasks)
     new_task = {"id": task_id, "description": description, "status": "pending"}
     tasks.append(new_task)
+    # Increment global counter for next ID
+    global _next_id
+    _next_id += 1
     return new_task
 
 
