@@ -33,6 +33,7 @@ class Agent:
                         if allowed is None or s["function"]["name"] in allowed]
         self.tool_names = {s["function"]["name"] for s in self.schemas}
         self.stats = {"steps": 0, "tool_calls": 0, "tokens": 0}
+        self.reads: dict[str, int] = {}  # how often each file was read (loop breaker)
         self.context_tokens = context_tokens  # None = never shorten the history
 
     def ask(self, task: str) -> str:
@@ -41,7 +42,7 @@ class Agent:
 
         for step in range(1, self.max_steps + 1):
             self.compact()
-            reply = self.llm.chat(self.messages, self.schemas)
+            reply = self.chat_with_shrinking()
             self.stats["steps"] += 1
             self.stats["tokens"] += reply.tokens
             self.messages.append(reply.to_message())
@@ -62,6 +63,9 @@ class Agent:
                     self.on_event("tool_call", {"step": step, "name": call.name, "args": args})
                     if call.name not in self.tool_names:
                         result = f"Error: tool '{call.name}' is not available to you."
+                    elif self.reading_in_circles(call.name, args):
+                        result = ("You have already read this file twice. Stop reading and do your "
+                                  "task now: write your file with write_file.")
                     else:
                         result = self.toolbox.run(call.name, args)
                 self.on_event("tool_result", {"name": call.name, "result": result})
@@ -70,10 +74,37 @@ class Agent:
 
         return f"Stopped after {self.max_steps} steps without finishing. Try a smaller task."
 
+    def reading_in_circles(self, name: str, args: dict) -> bool:
+        """Weaker models sometimes read the same files again and again without acting.
+        After 2 reads of the same file, further reads are refused with a nudge to act.
+        A file that was written in the meantime may be read again."""
+        if name in ("write_file", "edit_file"):
+            self.reads.pop(str(args.get("path")), None)
+            return False
+        if name != "read_file":
+            return False
+        key = str(args.get("path"))
+        self.reads[key] = self.reads.get(key, 0) + 1
+        return self.reads[key] > 2
+
     # ---------- keeping the conversation small ----------
+    def chat_with_shrinking(self):
+        """Call the model. If the provider says the request is too large (error 413),
+        shorten the history more and try again, up to 3 times."""
+        for attempt in range(4):
+            try:
+                return self.llm.chat(self.messages, self.schemas)
+            except Exception as e:
+                if getattr(e, "status_code", None) != 413 or attempt == 3:
+                    raise
+                # aim well below the size that was just rejected
+                self.context_tokens = int(min(self.context_tokens or 10**9, self.size()) * 0.6)
+                self.compact(keep_last=1)
+
     def size(self) -> int:
-        """Rough token count: about 4 characters per token."""
-        return len(json.dumps(self.messages)) // 4 + len(json.dumps(self.schemas)) // 4
+        """Rough token count. Code has more tokens per character than prose, so we
+        count about 3 characters per token to stay on the safe side."""
+        return len(json.dumps(self.messages)) // 3 + len(json.dumps(self.schemas)) // 3
 
     def compact(self, keep_last: int = 3) -> None:
         """If the history is over budget, shorten OLD tool outputs and OLD file contents
@@ -84,7 +115,7 @@ class Agent:
             return
         for m in self.messages[2:-keep_last]:
             if m["role"] == "tool" and len(m["content"]) > 400:
-                m["content"] = m["content"][:300] + "\n...[older output shortened; read the file again if needed]"
+                m["content"] = m["content"][:300] + "\n...[older output shortened to save space]"
             for call in m.get("tool_calls", []):
                 fn = call["function"]
                 if len(fn["arguments"]) > 400:

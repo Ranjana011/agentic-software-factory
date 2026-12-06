@@ -105,7 +105,7 @@ factory/          # Project 2
   safety.py       #   shell command policy
   report.py       #   FACTORY_REPORT.md
   main.py         #   command-line interface
-tests/            # 28 tests, using a scripted fake team (no API key needed)
+tests/            # 33 tests, using a scripted fake team (no API key needed)
 examples/         # sample projects built by the factory
 docs/             # architecture and design notes
 ```

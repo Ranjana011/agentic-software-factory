@@ -72,7 +72,7 @@ def test_llm_client_retries_bad_tool_json():
         return ok
 
     llm = object.__new__(LLMClient)  # skip the real API client
-    llm.model, llm.max_output_tokens = "m", 3000
+    llm.model, llm.max_output_tokens, llm.sleep = "m", 3000, lambda s: None
     llm.client = NS(chat=NS(completions=NS(create=create)))
     assert llm.chat([{"role": "user", "content": "hi"}], []).content == "done"
     assert len(sent) == 3 and sent[-1][-1]["content"] == TOOL_JSON_HINT
@@ -109,3 +109,66 @@ def test_tool_call_extras_are_sent_back_unchanged():
            "extra_content": {"google": {"thought_signature": "abc"}}}
     msg = LLMReply(None, [ToolCall("c1", "list_files", "{}", raw=raw)]).to_message()
     assert msg["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "abc"
+
+
+class Limited(Exception):
+    def __init__(self, status, msg):
+        self.status_code, self.msg = status, msg
+
+    def __str__(self):
+        return self.msg
+
+
+def test_rate_limit_waits_then_retries():
+    from types import SimpleNamespace as NS
+    from agent.llm import LLMClient, retry_wait
+
+    assert retry_wait(Limited(429, "per minute... Please retry in 5.58s.")) == 6.58
+    assert retry_wait(Limited(503, "high demand")) == 20.0
+    assert retry_wait(Limited(429, "tokens per day. Please try again in 28m7.3s.")) is None
+    assert retry_wait(Limited(400, "bad")) is None
+
+    calls, slept = [], []
+    ok = NS(choices=[NS(message=NS(content="done", tool_calls=None))], usage=None)
+
+    def create(**kw):
+        calls.append(1)
+        if len(calls) < 3:
+            raise Limited(429, "Please retry in 2s.")
+        return ok
+
+    llm = object.__new__(LLMClient)
+    llm.model, llm.max_output_tokens, llm.sleep = "m", 3000, slept.append
+    llm.client = NS(chat=NS(completions=NS(create=create)))
+    assert llm.chat([], []).content == "done"
+    assert slept == [3.0, 3.0]
+
+
+def test_request_too_large_shrinks_history_and_retries(tmp_path):
+    class TooLarge(Exception):
+        status_code = 413
+
+    class Picky:
+        """Rejects any request whose history is longer than 6,000 characters."""
+        def __init__(self):
+            self.replies = [LLMReply(None, [call(1, "write_file", path="a.py", content="x" * 20000)]),
+                            LLMReply("done")]
+
+        def chat(self, messages, tools):
+            if len(json.dumps(messages)) > 6000:
+                raise TooLarge("Request too large")
+            return self.replies.pop(0)
+
+    agent = Agent(Picky(), Toolbox(tmp_path), context_tokens=100000)
+    assert agent.ask("go") == "done"
+
+
+def test_reading_the_same_file_in_circles_is_stopped(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n")
+    reads = [LLMReply(None, [call(i, "read_file", path="a.py")]) for i in range(3)]
+    llm = FakeLLM(reads + [LLMReply(None, [call(9, "write_file", path="t.py", content="ok")]),
+                           LLMReply("done")])
+    agent = Agent(llm, Toolbox(tmp_path))
+    assert agent.ask("go") == "done"
+    third_read_result = llm.seen[3][-1]["content"]
+    assert "already read this file twice" in third_read_result

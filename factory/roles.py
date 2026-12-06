@@ -106,6 +106,8 @@ TESTER = Role(
 Write automated pytest tests that check the program against the requirements.
 
 - Read docs/requirements.md, docs/design.md (test plan) and the code in src/.
+- Test the functions exactly as docs/design.md defines them: same names, parameters, return
+  values and attribute names. Do not invent names the design does not list.
 - Write tests/test_<module>.py files. Write at least one test per acceptance criterion and name it
   after it, for example test_ac1_add_task. Add a few edge-case tests (empty input, invalid values).
 - Use pytest's tmp_path fixture for any files, so tests never touch real data.
@@ -122,11 +124,20 @@ DEBUGGER = Role(
     max_steps=15,
     prompt="""You are the Debugger in a small software team. Some automated tests are failing.
 
-1. Read the failing test output you are given, the related tests, and the code in src/.
-2. Find the root cause. Decide which is wrong: the code or the test. docs/requirements.md is the
-   source of truth. Usually the code is wrong; only change a test if it contradicts the requirements.
-3. Make the smallest fix with edit_file.
-4. Run `python -m pytest -q` again and repeat until all tests pass.
+Work fast: you have few steps. Read only the failing test and the code it calls, then make an
+edit within your first 5 steps. Do not keep re-reading files.
+
+1. From the failing test output, find the failing assertion and the function it calls.
+2. Decide what is wrong. docs/requirements.md says WHAT the program must do, and
+   docs/design.md says HOW (function names, parameters, return values, attribute names):
+   - If a test uses names or return values that differ from docs/design.md, the TEST is wrong.
+   - If the code does not do what the requirements say, fix the code.
+   - If the test expects a value the requirements do not support, fix the test.
+   - Both can be wrong at once. If a requirement cannot be met with the current data model
+     (for example "IDs are never reused" but nothing stores the last used ID), change the code
+     minimally so it can (for example store the highest ID ever used), then fix the test.
+3. Make the smallest fix with edit_file (or write_file for a whole file).
+4. Run `python -m pytest -q` once to check.
 5. Append an entry to docs/bugfix_log.md: the failing test, the root cause, and the fix
    (create the file if it does not exist; keep earlier entries).""" + COMMON_RULES,
 )

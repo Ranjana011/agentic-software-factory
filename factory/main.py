@@ -30,6 +30,9 @@ def show(kind: str, data: dict) -> None:
         print(f"{YELLOW}  🔧 {data['name']}({args}){RESET}")
     elif kind == "tool_result" and data["result"].startswith("Error"):
         print(f"{DIM}     ↳ {data['result'][:120]}{RESET}")
+    elif kind == "rolled_back":
+        print(f"{RED}  ↩ Round {data['round']} made it worse ({data['after'].passed} passed, "
+              f"{data['after'].failed} failed); undoing it and keeping the earlier code{RESET}")
     elif kind == "stage_skipped":
         print(f"{DIM}=== {data['result'].name} · skipped (already done) ==={RESET}")
     elif kind == "reminder":

@@ -177,3 +177,22 @@ def test_resume_skips_finished_stages(tmp_path):
     assert f.run("calc") is True
     skipped = [s.name for s in f.stages if s.summary.startswith("Skipped")]
     assert skipped == ["1. Requirements", "2. Design", "3. Code"]
+
+
+def test_debug_round_that_makes_things_worse_is_undone(tmp_path):
+    script = happy_script()
+    two_tests = TEST + "\n\ndef test_ac2_add_zero():\n    assert add(4, 0) == 4\n"
+    script["QA Tester"][0] = LLMReply(None, [write(4, "tests/test_calc.py", two_tests)])
+    broken = "def add(a, b):\n    return a * b\n"  # breaks the test that used to pass
+    script["Debugger"] = [
+        LLMReply(None, [write(5, "src/calc.py", broken)]), LLMReply("Tried a fix."),
+        LLMReply(None, [ToolCall("c6", "edit_file", json.dumps(
+            {"path": "src/calc.py", "old": FIXED_OLD, "new": FIXED_NEW}))]), LLMReply("Fixed."),
+    ]
+    team = FakeTeam(script)
+    f = Factory(team, tmp_path / "p", confirm=lambda c: True)
+    assert f.run("calc") is True
+    labels = [t.label for t in f.test_runs]
+    assert "round 1 undone (made it worse)" in labels
+    # round 2 started from the restored code (the original bug), not the broken version
+    assert "a + b" in (tmp_path / "p/src/calc.py").read_text()

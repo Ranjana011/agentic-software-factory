@@ -7,7 +7,9 @@ stages, checks that each stage produced its document, runs the test suite
 itself (so "tests pass" is a fact, not the AI's claim), and decides whether
 the debugger is needed.
 """
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -54,6 +56,11 @@ class TestRun:
 
 class StageFailed(Exception):
     pass
+
+
+def is_worse(new: "TestRun", old: "TestRun") -> bool:
+    """Fewer passing tests, or the same number passing but more failing."""
+    return new.passed < old.passed or (new.passed == old.passed and new.failed > old.failed)
 
 
 class Factory:
@@ -130,6 +137,24 @@ class Factory:
         p = self.root / expect
         return not p.is_file() or not p.read_text(encoding="utf-8").strip()
 
+    # ---------- rollback for the debug loop ----------
+    def snapshot(self) -> dict[Path, bytes]:
+        """Copy of every file in src/ and tests/ (the files the debugger may change)."""
+        files = {}
+        for folder in ("src", "tests"):
+            for f in (self.root / folder).rglob("*"):
+                if f.is_file() and "__pycache__" not in f.parts:
+                    files[f] = f.read_bytes()
+        return files
+
+    def restore(self, saved: dict[Path, bytes]) -> None:
+        """Put src/ and tests/ back exactly as they were in the snapshot."""
+        for f in set(self.snapshot()) - set(saved):
+            f.unlink()  # a file the debugger created
+        for f, data in saved.items():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+
     def require(self, path: str, stage: str) -> None:
         """Quality gate: a stage must actually produce its file before we move on."""
         p = self.root / path
@@ -138,10 +163,15 @@ class Factory:
 
     def run_tests(self, label: str) -> TestRun:
         """Run pytest ourselves; this, not the AI's opinion, decides pass or fail."""
+        # Remove Python's cached .pyc files: after a quick edit or an undo they can be stale,
+        # and then the tests would run old code.
+        for cache in self.root.rglob("__pycache__"):
+            shutil.rmtree(cache, ignore_errors=True)
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         try:
             r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
                                cwd=self.root, capture_output=True, text=True, timeout=180,
-                               encoding="utf-8", errors="replace")
+                               encoding="utf-8", errors="replace", env=env)
             out = r.stdout + r.stderr
             code = r.returncode
         except subprocess.TimeoutExpired:
@@ -198,12 +228,23 @@ class Factory:
 
         run = self.run_tests("after testing")
         fix_round = 0
+        note = ""
         while not run.ok and fix_round < self.max_fix_rounds:
             fix_round += 1
+            saved = self.snapshot()  # so a "fix" that makes things worse can be undone
             self.run_stage(f"5. Debug (round {fix_round})", DEBUGGER,
-                           f"These tests are failing ({run.failed} failed, {run.passed} passed). "
+                           f"{note}These tests are failing ({run.failed} failed, {run.passed} passed). "
                            f"pytest output:\n\n{run.output}\n\nFind and fix the root cause.")
-            run = self.run_tests(f"after debug round {fix_round}")
+            new = self.run_tests(f"after debug round {fix_round}")
+            if is_worse(new, run):
+                self.restore(saved)
+                self.on_event("rolled_back", {"round": fix_round, "before": run, "after": new})
+                self.test_runs.append(TestRun(f"round {fix_round} undone (made it worse)",
+                                              run.passed, run.failed, run.ok, run.output))
+                note = (f"Note: the previous fix attempt made things worse ({new.passed} passed, "
+                        f"{new.failed} failed) and was undone. Try a different, smaller fix.\n\n")
+            else:
+                run, note = new, ""
 
         self.run_stage("6. Documentation", DOCUMENTER,
                        "The program is finished. Read docs/, src/ and tests/, then write README.md.",

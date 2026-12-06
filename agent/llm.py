@@ -3,6 +3,8 @@
 The rest of the agent never touches the provider SDK directly: it only sees
 `LLMReply`. That makes it easy to swap providers or plug in a fake LLM for tests.
 """
+import re
+import time
 from dataclasses import dataclass, field
 
 
@@ -43,10 +45,13 @@ class LLMClient:
         self.client = OpenAI(api_key=api_key, base_url=base_url, max_retries=6)
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.sleep = time.sleep  # replaced in tests
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
         extra: list[dict] = []
-        for attempt in range(TOOL_JSON_RETRIES + 1):
+        waits = 0
+        attempt = 0
+        while True:
             try:
                 resp = self.client.chat.completions.create(
                     model=self.model, messages=messages + extra, tools=tools,
@@ -55,11 +60,21 @@ class LLMClient:
                 )
                 break
             except Exception as e:
+                # Per-minute limits (429) and busy servers (503): wait as long as the
+                # provider asks, then try again. Long waits (e.g. a daily limit) stop.
+                wait = retry_wait(e)
+                if wait is not None and waits < MAX_WAITS:
+                    waits += 1
+                    print(f"     ⏳ API limit or busy server; waiting {wait:.0f}s and retrying "
+                          f"({waits}/{MAX_WAITS})")
+                    self.sleep(wait)
+                    continue
                 # Groq returns 400 "Failed to parse tool call arguments as JSON" or
                 # "Parsing failed ... failed_generation" when the model's output is malformed
                 # (common with long file contents). Retry with a hint.
-                if not is_bad_tool_call(e) or attempt == TOOL_JSON_RETRIES:
+                if not is_bad_tool_call(e) or attempt >= TOOL_JSON_RETRIES:
                     raise
+                attempt += 1
                 extra = [{"role": "user", "content": TOOL_JSON_HINT}]
         m = resp.choices[0].message
         calls = [ToolCall(c.id, c.function.name, c.function.arguments or "{}",
@@ -70,6 +85,22 @@ class LLMClient:
 
 
 TOOL_JSON_RETRIES = 3
+MAX_WAITS = 10       # how many times we wait for rate limits / busy servers per request
+MAX_WAIT_SECONDS = 90
+
+
+def retry_wait(e: Exception) -> float | None:
+    """Seconds to wait before retrying, or None if this error should not be retried."""
+    status = getattr(e, "status_code", None)
+    if status not in (429, 503):
+        return None
+    text = str(e)
+    response = getattr(e, "response", None)
+    if response is not None:
+        text += " " + response.text
+    m = re.search(r"(?:retry|try again) in (?:(\d+)m)?([\d.]+)s", text)
+    wait = (int(m.group(1) or 0) * 60 + float(m.group(2)) + 1) if m else 20.0
+    return wait if wait <= MAX_WAIT_SECONDS else None
 TOOL_JSON_HINT = (
     "Your last tool call was rejected because its arguments were not valid JSON. "
     "Try again. Escape quotes, backslashes and newlines inside strings correctly. "
